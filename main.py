@@ -37,7 +37,7 @@ QUERY_COUNT = {
     "user_getter": 0,
     "follower_getter": 0,
     "graph_repos_stars": 0,
-    "recursive_loc": 0,
+    "repo_loc": 0,
     "loc_query": 0,
 }
 
@@ -219,24 +219,18 @@ def graph_repos_stars(count_type, owner_affiliation):
 
 
 # Traverse commit history for one repository, 100 commits at a time, until there are no more pages.
-def recursive_loc(
-    owner,
-    repo_name,
-    cache_rows,
-    cache_header,
-    addition_total=0,
-    deletion_total=0,
-    my_commits=0,
-    cursor=None,
-):
-    query_count("recursive_loc")
+# This loops instead of recursing: a long history would otherwise hit Python's recursion limit.
+# forked_at is the creation date of a fork, or None. A fork carries the whole upstream history, so only
+# the user's own commits since the fork are requested. Both filters are needed: without a start date
+# GitHub answers an author filter over a very large history with a server error.
+def repo_loc(owner, repo_name, cache_rows, cache_header, forked_at=None):
     query = """
-    query ($repo_name: String!, $owner: String!, $cursor: String) {
+    query ($repo_name: String!, $owner: String!, $cursor: String, $author: CommitAuthor, $since: GitTimestamp) {
         repository(name: $repo_name, owner: $owner) {
             defaultBranchRef {
                 target {
                     ... on Commit {
-                        history(first: 100, after: $cursor) {
+                        history(first: 100, after: $cursor, author: $author, since: $since) {
                             edges {
                                 node {
                                     ... on Commit {
@@ -260,68 +254,46 @@ def recursive_loc(
             }
         }
     }"""
-    variables = {"repo_name": repo_name, "owner": owner, "cursor": cursor}
-    data = graphql_request(
-        "recursive_loc",
-        query,
-        variables,
-        partial_cache=(cache_rows, cache_header),
-    )
-    branch = data["repository"]["defaultBranchRef"]
+    addition_total = 0
+    deletion_total = 0
+    my_commits = 0
+    cursor = None
 
-    # Empty repositories do not have a default branch, so they contribute nothing here.
-    if branch is None:
-        return 0, 0, 0
+    while True:
+        query_count("repo_loc")
+        variables = {
+            "repo_name": repo_name,
+            "owner": owner,
+            "cursor": cursor,
+            "author": {"id": OWNER_ID} if forked_at else None,
+            "since": forked_at,
+        }
+        data = graphql_request(
+            "repo_loc",
+            query,
+            variables,
+            partial_cache=(cache_rows, cache_header),
+        )
+        branch = data["repository"]["defaultBranchRef"]
 
-    history = branch["target"]["history"]
-    return loc_counter_one_repo(
-        owner,
-        repo_name,
-        cache_rows,
-        cache_header,
-        history,
-        addition_total,
-        deletion_total,
-        my_commits,
-    )
+        # Empty repositories do not have a default branch, so they contribute nothing here.
+        if branch is None:
+            return 0, 0, 0
 
+        history = branch["target"]["history"]
+        for edge in history["edges"]:
+            author = edge["node"].get("author") or {}
+            user = author.get("user") or {}
 
-# Consume one page of commit history for a single repository.
-# Only commits authored by the current GitHub user count toward the stored LOC totals.
-def loc_counter_one_repo(
-    owner,
-    repo_name,
-    cache_rows,
-    cache_header,
-    history,
-    addition_total,
-    deletion_total,
-    my_commits,
-):
-    for edge in history["edges"]:
-        author = edge["node"].get("author") or {}
-        user = author.get("user") or {}
+            # GitHub can return commits without a mapped user, so guard against missing author identities.
+            if user.get("id") == OWNER_ID:
+                my_commits += 1
+                addition_total += edge["node"]["additions"]
+                deletion_total += edge["node"]["deletions"]
 
-        # GitHub can return commits without a mapped user, so guard against missing author identities.
-        if user.get("id") == OWNER_ID:
-            my_commits += 1
-            addition_total += edge["node"]["additions"]
-            deletion_total += edge["node"]["deletions"]
-
-    if not history["pageInfo"]["hasNextPage"]:
-        return addition_total, deletion_total, my_commits
-
-    # Recurse with the accumulated totals until the full repository history has been processed.
-    return recursive_loc(
-        owner,
-        repo_name,
-        cache_rows,
-        cache_header,
-        addition_total,
-        deletion_total,
-        my_commits,
-        history["pageInfo"]["endCursor"],
-    )
+        if not history["pageInfo"]["hasNextPage"]:
+            return addition_total, deletion_total, my_commits
+        cursor = history["pageInfo"]["endCursor"]
 
 
 # Fetch every repository that should contribute to LOC stats, then hand the full list to the cache layer.
@@ -334,6 +306,8 @@ def loc_query(owner_affiliation, comment_size=0, force_cache=False):
                     node {
                         ... on Repository {
                             nameWithOwner
+                            isFork
+                            createdAt
                             defaultBranchRef {
                                 target {
                                     ... on Commit {
@@ -437,11 +411,12 @@ def cache_builder(edges, comment_size, force_cache, loc_add=0, loc_del=0):
                 continue
 
             owner, repo_name = repository_name.split("/", 1)
-            additions, deletions, my_commits = recursive_loc(
+            additions, deletions, my_commits = repo_loc(
                 owner,
                 repo_name,
                 cache_rows,
                 cache_header,
+                edge["node"]["createdAt"] if edge["node"]["isFork"] else None,
             )
             cache_rows[index] = (
                 f"{stored_hash} {current_commit_count} {my_commits} "
